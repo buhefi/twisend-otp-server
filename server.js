@@ -90,6 +90,10 @@ async function sendSmsViaAfricasTalking(phone254, message) {
   return data;
 }
 
+app.get("/", (req, res) => {
+  res.json({ ok: true, service: "twisend-otp-server" });
+});
+
 app.post("/api/otp/status", async (req, res) => {
   try {
     const phone = normalizeKePhone(req.body?.phone);
@@ -100,7 +104,7 @@ app.post("/api/otp/status", async (req, res) => {
     }
 
     const customers = await sbFetch(
-      `customers?phone=eq.${encodeURIComponent(phone)}&select=phone_verified&limit=1`
+      `customers?phone_number=eq.${encodeURIComponent(phone)}&select=phone_verified&limit=1`
     );
     const recentOtps = await sbFetch(
       `otp_codes?phone=eq.${encodeURIComponent(phone)}&order=created_at.desc&limit=1`
@@ -212,7 +216,7 @@ app.post("/api/otp/verify", async (req, res) => {
       body: JSON.stringify({ verified_at: new Date().toISOString() }),
     });
 
-    await sbFetch(`customers?phone=eq.${encodeURIComponent(phone)}`, {
+    await sbFetch(`customers?phone_number=eq.${encodeURIComponent(phone)}`, {
       method: "PATCH",
       body: JSON.stringify({ phone_verified: true }),
     });
