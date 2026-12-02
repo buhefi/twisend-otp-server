@@ -15,7 +15,7 @@ app.use((req, res, next) => {
 
 const {
   PORT = 3000,
-  AT_USERNAME = "sandbox",
+  AT_USERNAME,
   AT_API_KEY,
   AT_SENDER_ID = "",
   OTP_PEPPER,
@@ -31,6 +31,17 @@ function normalizeKePhone(raw) {
   if (/^254[17]\d{8}$/.test(digits)) return digits;
   return null;
 }
+
+function getPhoneInput(body) {
+  return body?.phone ?? body?.to ?? body?.phoneNumber;
+}
+
+app.use((req, res, next) => {
+  const body = { ...(req.body || {}) };
+  if ("code" in body) body.code = "***";
+  console.log(`[req] ${req.method} ${req.originalUrl}`, JSON.stringify(body));
+  next();
+});
 
 function hashOtp(phone, code) {
   return crypto
@@ -59,10 +70,7 @@ async function sbFetch(path, options = {}) {
 }
 
 async function sendSmsViaAfricasTalking(phone254, message) {
-  const endpoint =
-    AT_USERNAME === "sandbox"
-      ? "https://api.sandbox.africastalking.com/version1/messaging"
-      : "https://api.africastalking.com/version1/messaging";
+  const endpoint = "https://api.africastalking.com/version1/messaging";
 
   const params = new URLSearchParams({
     username: AT_USERNAME,
@@ -83,9 +91,24 @@ async function sendSmsViaAfricasTalking(phone254, message) {
     body: params.toString(),
   });
 
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(`Africa's Talking error ${res.status}: ${JSON.stringify(data)}`);
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  console.log(`[AT] SMS response status=${res.status}:`, JSON.stringify(data, null, 2));
+
+  const recipients = data?.SMSMessageData?.Recipients;
+  const failed = Array.isArray(recipients)
+    ? recipients.find((r) => r.statusCode !== undefined && ![100, 101, 102].includes(Number(r.statusCode)))
+    : null;
+  if (!res.ok || failed || (Array.isArray(recipients) && recipients.length === 0)) {
+    const err = new Error(`Africa's Talking error ${res.status}`);
+    err.atStatus = res.status;
+    err.atDetails = data;
+    throw err;
   }
   return data;
 }
@@ -96,8 +119,8 @@ app.get("/", (req, res) => {
 
 app.post("/api/otp/status", async (req, res) => {
   try {
-    const phone = normalizeKePhone(req.body?.phone);
-    const enabled = OTP_ENABLED === "true" && Boolean(AT_API_KEY && OTP_PEPPER);
+    const phone = normalizeKePhone(getPhoneInput(req.body));
+    const enabled = OTP_ENABLED === "true" && Boolean(AT_USERNAME && AT_API_KEY && OTP_PEPPER);
 
     if (!phone) {
       return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...)." });
@@ -131,11 +154,11 @@ app.post("/api/otp/status", async (req, res) => {
 
 app.post("/api/otp/send", async (req, res) => {
   try {
-    const phone = normalizeKePhone(req.body?.phone);
+    const phone = normalizeKePhone(getPhoneInput(req.body));
     if (!phone) {
       return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...)." });
     }
-    if (OTP_ENABLED !== "true" || !AT_API_KEY || !OTP_PEPPER) {
+    if (OTP_ENABLED !== "true" || !AT_USERNAME || !AT_API_KEY || !OTP_PEPPER) {
       return res.status(503).json({ error: "SMS OTP is not enabled yet." });
     }
 
@@ -173,14 +196,18 @@ app.post("/api/otp/send", async (req, res) => {
 
     return res.json({ sent: true, phone, expiresInSeconds: 600 });
   } catch (err) {
-    console.error(err);
-    return res.status(502).json({ error: "Could not send verification SMS." });
+    console.error("[send] failed:", err.message, err.atDetails ? JSON.stringify(err.atDetails, null, 2) : err);
+    return res.status(502).json({
+      error: "Could not send verification SMS.",
+      message: err.message,
+      details: err.atDetails ?? null,
+    });
   }
 });
 
 app.post("/api/otp/verify", async (req, res) => {
   try {
-    const phone = normalizeKePhone(req.body?.phone);
+    const phone = normalizeKePhone(getPhoneInput(req.body));
     const code = String(req.body?.code || "").trim();
 
     if (!phone || !/^\d{6}$/.test(code)) {
