@@ -241,6 +241,73 @@ async function sendSmsViaAfricasTalking(phone254, message, tag = "[AT]") {
   return { messageId: recipient.messageId, status: recipient.status, cost: recipient.cost };
 }
 
+/* ---------- Device sessions (proof that THIS device passed OTP for a phone) ---------- */
+
+// After a correct OTP the server issues a random token. The browser keeps it in localStorage; only a hash is stored here.
+// A phone number that is merely "verified in the database" never skips OTP on a new device.
+const SESSION_DAYS = 180;
+const MAX_SESSIONS_PER_PHONE = 5;
+const hashToken = (t) => crypto.createHash("sha256").update(`${t}:${OTP_PEPPER}`).digest("hex");
+const cleanToken = (raw) => {
+  const t = typeof raw === "string" ? raw.trim() : "";
+  return /^[A-Za-z0-9_-]{32,128}$/.test(t) ? t : null;
+};
+const sessionExpiry = () => new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+async function createDeviceSession(phone) {
+  const token = crypto.randomBytes(32).toString("base64url");
+  await sbFetch("device_sessions", {
+    method: "POST",
+    body: JSON.stringify({ phone, token_hash: hashToken(token), expires_at: sessionExpiry() }),
+  });
+  // Keep only the newest sessions for a phone so old devices drop off.
+  const old = await sbFetch(
+    `device_sessions?phone=eq.${encodeURIComponent(phone)}&select=id&order=created_at.desc&offset=${MAX_SESSIONS_PER_PHONE}`
+  );
+  if (Array.isArray(old) && old.length) {
+    await sbFetch(`device_sessions?id=in.(${old.map((r) => r.id).join(",")})`, { method: "DELETE" });
+  }
+  return token;
+}
+
+async function findDeviceSession(phone, token) {
+  if (!token) return null;
+  const rows = await sbFetch(
+    `device_sessions?phone=eq.${encodeURIComponent(phone)}&token_hash=eq.${hashToken(token)}&expires_at=gt.${encodeURIComponent(
+      new Date().toISOString()
+    )}&select=id&limit=1`
+  );
+  return rows?.[0] ?? null;
+}
+
+/* ---------- OTP SMS send limits (each SMS costs money) ---------- */
+
+const SEND_COOLDOWN_SECONDS = 60;
+const MAX_SENDS_PER_PHONE_PER_HOUR = 5;
+const MAX_SENDS_PER_IP_PER_HOUR = 10;
+const ipSends = new Map();
+
+function clientIp(req) {
+  return String(req.headers["x-forwarded-for"] || req.ip || "unknown").split(",")[0].trim();
+}
+// Returns 0 if allowed, otherwise the number of seconds the caller must wait.
+function ipRetryAfter(ip) {
+  const now = Date.now();
+  const hits = (ipSends.get(ip) || []).filter((t) => now - t < 3600000);
+  ipSends.set(ip, hits);
+  return hits.length >= MAX_SENDS_PER_IP_PER_HOUR ? Math.ceil((hits[0] + 3600000 - now) / 1000) : 0;
+}
+const noteIpSend = (ip) => ipSends.set(ip, [...(ipSends.get(ip) || []), Date.now()]);
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, hits] of ipSends) {
+    const live = hits.filter((t) => now - t < 3600000);
+    live.length ? ipSends.set(ip, live) : ipSends.delete(ip);
+  }
+}, 10 * 60 * 1000).unref();
+
+const waitText = (sec) => (sec >= 90 ? `${Math.ceil(sec / 60)} minutes` : `${sec} seconds`);
+
 /* ---------- Routes ---------- */
 
 app.get("/", (req, res) => {
@@ -259,9 +326,6 @@ app.post("/api/otp/status", async (req, res) => {
       return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...).", code: "INVALID_PHONE" });
     }
 
-    const customers = await sbFetch(
-      `customers?phone_number=eq.${encodeURIComponent(phone)}&select=phone_verified&limit=1`
-    );
     const recentOtps = await sbFetch(
       `otp_codes?phone=eq.${encodeURIComponent(phone)}&order=created_at.desc&limit=1`
     );
@@ -270,15 +334,11 @@ app.post("/api/otp/status", async (req, res) => {
     if (recentOtps?.length) {
       const lastCreated = new Date(recentOtps[0].created_at).getTime();
       const elapsedSec = Math.floor((Date.now() - lastCreated) / 1000);
-      if (elapsedSec < 60) cooldownSeconds = 60 - elapsedSec;
+      if (elapsedSec < SEND_COOLDOWN_SECONDS) cooldownSeconds = SEND_COOLDOWN_SECONDS - elapsedSec;
     }
 
-    return res.json({
-      enabled,
-      phone,
-      verified: Boolean(customers?.[0]?.phone_verified),
-      cooldownSeconds,
-    });
+    // Deliberately no "verified" flag: a number being verified in the database must never skip OTP on a new device.
+    return res.json({ enabled, phone, cooldownSeconds });
   } catch (err) {
     console.error(`${tag} failed:`, err);
     return res.status(500).json({ error: "Unable to check OTP status right now.", code: "STATUS_FAILED" });
@@ -304,21 +364,44 @@ app.post("/api/otp/send", async (req, res) => {
       return res.status(503).json({ error: "SMS verification is not enabled yet.", code: "OTP_DISABLED" });
     }
 
+    const ip = clientIp(req);
+    const ipWait = ipRetryAfter(ip);
+    if (ipWait > 0) {
+      console.warn(`${tag} IP limit hit for ${ip}: wait ${ipWait}s`);
+      return res.status(429).json({
+        error: `Too many codes were requested from this device. Please try again in ${waitText(ipWait)}.`,
+        code: "IP_LIMIT",
+        retryAfterSeconds: ipWait,
+      });
+    }
+
+    // Last hour of codes for this phone (oldest first): drives both the 60s cooldown and the hourly cap.
+    const hourAgo = new Date(Date.now() - 3600000).toISOString();
     const recentOtps = await sbFetch(
-      `otp_codes?phone=eq.${encodeURIComponent(phone)}&order=created_at.desc&limit=1`
+      `otp_codes?phone=eq.${encodeURIComponent(phone)}&created_at=gte.${encodeURIComponent(hourAgo)}&select=created_at&order=created_at.asc`
     );
     if (recentOtps?.length) {
-      const lastCreated = new Date(recentOtps[0].created_at).getTime();
+      const lastCreated = new Date(recentOtps[recentOtps.length - 1].created_at).getTime();
       const elapsedSec = Math.floor((Date.now() - lastCreated) / 1000);
-      if (elapsedSec < 60) {
-        console.log(`${tag} cooldown active for ${toE164(phone)}: ${60 - elapsedSec}s left`);
+      if (elapsedSec < SEND_COOLDOWN_SECONDS) {
+        console.log(`${tag} cooldown active for ${toE164(phone)}: ${SEND_COOLDOWN_SECONDS - elapsedSec}s left`);
         return res.status(429).json({
-          error: `Please wait ${60 - elapsedSec}s before requesting another code.`,
+          error: `Please wait ${SEND_COOLDOWN_SECONDS - elapsedSec}s before requesting another code.`,
           code: "COOLDOWN",
-          cooldownSeconds: 60 - elapsedSec,
+          cooldownSeconds: SEND_COOLDOWN_SECONDS - elapsedSec,
+        });
+      }
+      if (recentOtps.length >= MAX_SENDS_PER_PHONE_PER_HOUR) {
+        const wait = Math.max(1, Math.ceil((new Date(recentOtps[0].created_at).getTime() + 3600000 - Date.now()) / 1000));
+        console.warn(`${tag} hourly limit hit for ${toE164(phone)}: ${recentOtps.length} codes in the last hour, wait ${wait}s`);
+        return res.status(429).json({
+          error: `Too many codes were requested for this number. Please try again in ${waitText(wait)}.`,
+          code: "HOURLY_LIMIT",
+          retryAfterSeconds: wait,
         });
       }
     }
+    noteIpSend(ip);
 
     const code = String(crypto.randomInt(100000, 1000000));
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
@@ -421,11 +504,59 @@ app.post("/api/otp/verify", async (req, res) => {
       body: JSON.stringify({ phone_verified: true }),
     });
 
-    console.log(`${tag} verified ${toE164(phone)}`);
-    return res.json({ verified: true, phone });
+    // Prove-this-device token. If it cannot be created the user is still verified now; they just verify again next visit.
+    let deviceToken = null;
+    try {
+      deviceToken = await createDeviceSession(phone);
+    } catch (sessErr) {
+      console.error(`${tag} could not create device session:`, sessErr.message);
+    }
+
+    console.log(`${tag} verified ${toE164(phone)} deviceSession=${deviceToken ? "issued" : "NOT issued"}`);
+    return res.json({ verified: true, phone, deviceToken });
   } catch (err) {
     console.error(`${tag} failed:`, err);
     return res.status(500).json({ error: "Could not verify code right now.", code: "VERIFY_FAILED" });
+  }
+});
+
+// Is this device's saved token still valid for this phone? (No SMS is ever sent here.)
+app.post("/api/otp/session", async (req, res) => {
+  const tag = `[otp/session ${req.id}]`;
+  try {
+    const phone = normalizeKePhone(getPhoneInput(req.body));
+    const token = cleanToken(req.body?.deviceToken);
+    if (!phone) return res.status(400).json({ error: "Enter a valid Kenyan phone number.", code: "INVALID_PHONE" });
+    const session = await findDeviceSession(phone, token);
+    if (session) {
+      // Sliding expiry: a device that keeps coming back stays remembered.
+      sbFetch(`device_sessions?id=eq.${session.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ last_seen_at: new Date().toISOString(), expires_at: sessionExpiry() }),
+      }).catch((e) => console.error(`${tag} could not refresh session:`, e.message));
+    }
+    console.log(`${tag} ${toE164(phone)} valid=${Boolean(session)}`);
+    return res.json({ valid: Boolean(session), phone });
+  } catch (err) {
+    console.error(`${tag} failed:`, err);
+    return res.status(500).json({ error: "Could not check this device right now.", code: "SESSION_FAILED" });
+  }
+});
+
+// "Not you? Tap here to change": forget this device's session on the server too.
+app.post("/api/otp/logout", async (req, res) => {
+  const tag = `[otp/logout ${req.id}]`;
+  try {
+    const phone = normalizeKePhone(getPhoneInput(req.body));
+    const token = cleanToken(req.body?.deviceToken);
+    if (phone && token) {
+      await sbFetch(`device_sessions?phone=eq.${encodeURIComponent(phone)}&token_hash=eq.${hashToken(token)}`, { method: "DELETE" });
+      console.log(`${tag} session removed for ${toE164(phone)}`);
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error(`${tag} failed:`, err);
+    return res.status(500).json({ error: "Could not sign out this device right now.", code: "LOGOUT_FAILED" });
   }
 });
 
