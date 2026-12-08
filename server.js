@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import express from "express";
 
 const app = express();
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
-// CORS first, so even body-parse errors still carry CORS headers back to the browser.
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
@@ -12,85 +13,102 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
 const {
   PORT = 3000,
+  AT_USERNAME,
+  AT_API_KEY,
+  AT_SENDER_ID = "",
+  AT_BASE_URL, // optional override (testing only)
   OTP_PEPPER,
   OTP_ENABLED = "true",
+  OTP_MAX_SENDS = "5", // max code requests per phone per window
+  OTP_WINDOW_MIN = "30", // window length in minutes
+  OTP_IP_MAX_SENDS = "15", // max code requests per IP per window (stops number-rotation abuse)
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
 } = process.env;
 
-/* ---------- Africa's Talking config (always LIVE, read from env at call time) ---------- */
+/* ---------- logging (stdout = info, stderr = errors; both show in Railway Deploy Logs) ---------- */
+const log = (...a) => console.log(...a);
+const logErr = (...a) => console.error(...a);
+process.on("unhandledRejection", (e) => logErr("[fatal] unhandledRejection:", e));
+process.on("uncaughtException", (e) => logErr("[fatal] uncaughtException:", e));
 
-const AT_ENDPOINT = "https://api.africastalking.com/version1/messaging";
-
-function atConfig() {
-  return {
-    username: (process.env.AT_USERNAME || "").trim(),
-    apiKey: (process.env.AT_API_KEY || "").trim(),
-    senderId: (process.env.AT_SENDER_ID || "").trim(),
-  };
+/* ---------- send-attempt limiter (in memory; resets on redeploy/restart; use ONE Railway replica) ---------- */
+const MAX_SENDS = Math.max(1, Number(OTP_MAX_SENDS) || 5);
+const IP_MAX_SENDS = Math.max(MAX_SENDS, Number(OTP_IP_MAX_SENDS) || 15);
+const WINDOW_MS = Math.max(1, Number(OTP_WINDOW_MIN) || 30) * 60 * 1000;
+const hits = new Map();
+function recent(key) {
+  const cutoff = Date.now() - WINDOW_MS;
+  const a = (hits.get(key) || []).filter((t) => t > cutoff);
+  if (a.length) hits.set(key, a);
+  else hits.delete(key);
+  return a;
 }
-
-function otpReady() {
-  const { username, apiKey } = atConfig();
-  return OTP_ENABLED === "true" && Boolean(username && apiKey && OTP_PEPPER);
+// seconds until `key` may send again (0 = allowed now)
+function waitSeconds(key, max) {
+  const a = recent(key);
+  return a.length >= max ? Math.max(1, Math.ceil((a[0] + WINDOW_MS - Date.now()) / 1000)) : 0;
 }
+function recordHit(key) {
+  const a = recent(key);
+  a.push(Date.now());
+  hits.set(key, a);
+}
+setInterval(() => { for (const k of [...hits.keys()]) recent(k); }, 10 * 60 * 1000).unref();
+const clientIp = (req) => String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+const tryLaterMsg = (sec) => {
+  const m = Math.ceil(sec / 60);
+  return `Too many code requests for this number. Please try again in about ${m} minute${m === 1 ? "" : "s"}.`;
+};
 
-/* ---------- Phone helpers ---------- */
+// Africa's Talking: live mode uses your real username (e.g. TWISEND); only the username "sandbox" uses the sandbox host.
+const AT_SANDBOX = String(AT_USERNAME || "").toLowerCase() === "sandbox";
+const AT_ENDPOINT =
+  (AT_BASE_URL || (AT_SANDBOX ? "https://api.sandbox.africastalking.com" : "https://api.africastalking.com")) +
+  "/version1/messaging";
 
-// Accepts 07xx / 01xx, 7xx / 1xx (9 digits), 254..., +254..., 00254... (spaces/dashes ignored).
-// Returns the internal "254XXXXXXXXX" form (kept so existing DB rows and OTP hashes still match).
+log(
+  `[config] limit=${MAX_SENDS}/${WINDOW_MS / 60000}min per phone, ${IP_MAX_SENDS} per IP mode=${AT_SANDBOX ? "SANDBOX" : "LIVE"} endpoint=${AT_ENDPOINT} ` +
+    `AT_USERNAME=${AT_USERNAME ? JSON.stringify(AT_USERNAME) : "MISSING"} ` +
+    `AT_API_KEY=${AT_API_KEY ? `set(len ${AT_API_KEY.length})` : "MISSING"} ` +
+    `AT_SENDER_ID=${AT_SENDER_ID.trim() ? JSON.stringify(AT_SENDER_ID.trim()) : "(none, default shared sender)"} ` +
+    `OTP_PEPPER=${OTP_PEPPER ? "set" : "MISSING"} OTP_ENABLED=${OTP_ENABLED} ` +
+    `SUPABASE_URL=${SUPABASE_URL ? "set" : "MISSING"} SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY ? "set" : "MISSING"}`
+);
+
 function normalizeKePhone(raw) {
-  if (raw === undefined || raw === null) return null;
-  let digits = String(raw).replace(/\D/g, "");
-  if (digits.startsWith("00254")) digits = digits.slice(2);
+  if (!raw || typeof raw !== "string") return null;
+  const digits = raw.replace(/\D/g, "");
   if (/^0[17]\d{8}$/.test(digits)) return "254" + digits.slice(1);
   if (/^254[17]\d{8}$/.test(digits)) return digits;
-  if (/^[17]\d{8}$/.test(digits)) return "254" + digits;
   return null;
 }
-
-const toE164 = (phone254) => `+${phone254}`;
 
 function getPhoneInput(body) {
   return body?.phone ?? body?.to ?? body?.phoneNumber;
 }
 
-/* ---------- Request logging (shows up in Railway deploy logs) ---------- */
-
-let reqCounter = 0;
+// request + response logging (OTP codes are never logged)
 app.use((req, res, next) => {
-  if (req.originalUrl === "/") return next(); // skip health-check noise
-  req.id = `${Date.now().toString(36)}-${(++reqCounter).toString(36)}`;
   const started = Date.now();
   const body = { ...(req.body || {}) };
   if ("code" in body) body.code = "***";
-  console.log(
-    `[req ${req.id}] ${req.method} ${req.originalUrl} body=${JSON.stringify(body)} ip=${
-      req.headers["x-forwarded-for"] || req.ip
-    }`
-  );
-  res.on("finish", () => {
-    console.log(`[res ${req.id}] ${req.method} ${req.originalUrl} -> ${res.statusCode} in ${Date.now() - started}ms`);
-  });
+  log(`[req] ${req.method} ${req.originalUrl}`, JSON.stringify(body));
+  res.on("finish", () => log(`[res] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${Date.now() - started}ms)`));
   next();
 });
 
 function hashOtp(phone, code) {
-  return crypto
-    .createHash("sha256")
-    .update(`${phone}:${code}:${OTP_PEPPER}`)
-    .digest("hex");
+  return crypto.createHash("sha256").update(`${phone}:${code}:${OTP_PEPPER}`).digest("hex");
 }
 
 async function sbFetch(path, options = {}) {
   const url = `${SUPABASE_URL}/rest/v1/${path}`;
   const res = await fetch(url, {
     ...options,
+    signal: AbortSignal.timeout(15000),
     headers: {
       apikey: SUPABASE_SERVICE_ROLE_KEY,
       Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
@@ -99,87 +117,43 @@ async function sbFetch(path, options = {}) {
     },
   });
   const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
-    }
+  if (!res.ok) throw new Error(`Supabase error ${res.status}: ${text.slice(0, 300)}`);
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
   }
-  if (!res.ok) {
-    throw new Error(`Supabase error ${res.status}: ${text}`);
-  }
-  return data;
 }
 
-/* ---------- Africa's Talking SMS ---------- */
-
-// Per-recipient statusCode values from Africa's Talking (100-102 = accepted).
-const AT_STATUS_INFO = {
-  401: { name: "RiskHold", http: 502, msg: "The SMS provider put this message on hold. Please try again later." },
-  402: { name: "InvalidSenderId", http: 502, msg: "The SMS sender name is not approved yet. Please contact support." },
-  403: { name: "InvalidPhoneNumber", http: 422, msg: "The SMS provider rejected this phone number. Check the number and try again." },
-  404: { name: "UnsupportedNumberType", http: 422, msg: "This type of number cannot receive SMS. Please use a different number." },
-  405: { name: "InsufficientBalance", http: 502, msg: "SMS sending is temporarily unavailable. Please try again later or contact support." },
-  406: { name: "UserInBlacklist", http: 422, msg: "This number is blocked from receiving our SMS (opted out or blacklisted at the SMS provider). Please use a different number or contact support." },
-  407: { name: "CouldNotRouteMessage", http: 502, msg: "The SMS provider could not route the message to this number. Please try again shortly or use a different number." },
-  500: { name: "InternalServerError", http: 502, msg: "The SMS provider had a problem. Please try again shortly." },
-  501: { name: "GatewayError", http: 502, msg: "The SMS provider had a problem. Please try again shortly." },
-  502: { name: "RejectedByGateway", http: 502, msg: "The SMS provider could not deliver the code. Please try again shortly." },
+/* Africa's Talking per-recipient status codes -> clear message for the app + HTTP status for the response */
+const AT_CODES = {
+  401: { http: 503, code: "provider_risk_hold", error: "SMS is temporarily on hold at the provider. Please WhatsApp us on 0716 773 258." },
+  402: { http: 503, code: "invalid_sender_id", error: "SMS sender name is not approved yet. Please WhatsApp us on 0716 773 258." },
+  403: { http: 400, code: "invalid_phone_number", error: "That phone number was not accepted by the SMS provider. Check the number and try again." },
+  404: { http: 400, code: "unsupported_number_type", error: "That number cannot receive SMS from us. Please use a Kenyan mobile number." },
+  405: { http: 503, code: "provider_insufficient_balance", error: "SMS service is temporarily unavailable. Please WhatsApp us on 0716 773 258." },
+  406: { http: 422, code: "recipient_blocked", error: "This number cannot receive our SMS right now (it is on a carrier or SMS provider opt-out/block list). Try another number, or WhatsApp us on 0716 773 258." },
+  407: { http: 502, code: "provider_could_not_route", error: "The SMS provider could not route the message to this number. Please try again shortly." },
+  500: { http: 502, code: "provider_internal_error", error: "The SMS provider had an error. Please try again shortly." },
+  501: { http: 502, code: "provider_gateway_error", error: "The SMS provider had a gateway error. Please try again shortly." },
+  502: { http: 502, code: "provider_rejected", error: "The SMS provider rejected the message. Please try again shortly." },
 };
 
-class SmsError extends Error {
-  constructor(code, userMessage, { http = 502, providerStatus, providerStatusCode, providerHttpStatus, details } = {}) {
-    super(userMessage);
-    this.name = "SmsError";
-    this.code = code;
-    this.userMessage = userMessage;
-    this.http = http;
-    this.providerStatus = providerStatus;
-    this.providerStatusCode = providerStatusCode;
-    this.providerHttpStatus = providerHttpStatus;
-    this.details = details;
-  }
-}
+async function sendSmsViaAfricasTalking(phone254, message) {
+  const params = new URLSearchParams({ username: AT_USERNAME, to: `+${phone254}`, message });
+  if (AT_SENDER_ID.trim()) params.set("from", AT_SENDER_ID.trim());
 
-async function sendSmsViaAfricasTalking(phone254, message, tag = "[AT]") {
-  const { username, apiKey, senderId } = atConfig();
-  if (!username || !apiKey) {
-    throw new SmsError("SMS_NOT_CONFIGURED", "SMS sending is not configured on the server.", { http: 503 });
-  }
-  if (username.toLowerCase() === "sandbox") {
-    console.warn(`${tag} WARNING: AT_USERNAME is "sandbox". Live messages will NOT reach real phones. Use your live app username.`);
-  }
-
-  const to = toE164(phone254);
-  const params = new URLSearchParams({ username, to, message });
-  if (senderId) params.set("from", senderId);
-
-  // Never log the message (it contains the code) or the API key.
-  console.log(
-    `${tag} POST ${AT_ENDPOINT} username=${username} to=${to} from=${senderId || "(default)"} apiKeyLength=${apiKey.length} messageLength=${message.length}`
-  );
-
-  let res;
-  try {
-    res = await fetch(AT_ENDPOINT, {
-      method: "POST",
-      headers: {
-        apiKey,
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: params.toString(),
-      signal: AbortSignal.timeout(20000),
-    });
-  } catch (err) {
-    console.error(`${tag} network error calling Africa's Talking:`, err);
-    throw new SmsError("SMS_PROVIDER_UNREACHABLE", "Could not reach the SMS provider. Please try again shortly.", {
-      http: 502,
-      details: String(err?.message || err),
-    });
-  }
+  log(`[AT] POST ${AT_ENDPOINT} username=${AT_USERNAME} to=+${phone254} from=${AT_SENDER_ID.trim() || "(default)"}`);
+  const res = await fetch(AT_ENDPOINT, {
+    method: "POST",
+    signal: AbortSignal.timeout(20000),
+    headers: {
+      apiKey: AT_API_KEY,
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: params.toString(),
+  });
 
   const text = await res.text();
   let data;
@@ -188,144 +162,68 @@ async function sendSmsViaAfricasTalking(phone254, message, tag = "[AT]") {
   } catch {
     data = text;
   }
-  console.log(`${tag} response http=${res.status} body=${typeof data === "string" ? JSON.stringify(data) : JSON.stringify(data, null, 2)}`);
+  log(`[AT] response http=${res.status} body=${typeof data === "string" ? data.slice(0, 500) : JSON.stringify(data)}`);
 
-  // Credentials rejected (Africa's Talking answers 401 with a plain-text body)
-  if (res.status === 401 || res.status === 403) {
-    console.error(`${tag} AUTH FAILED: check AT_USERNAME (${username}) and AT_API_KEY on Railway. They must belong to the same live app.`);
-    throw new SmsError("SMS_AUTH_FAILED", "SMS service is not configured correctly. Please contact support.", {
-      http: 502,
-      providerHttpStatus: res.status,
-      details: data,
-    });
+  // HTTP-level failure (wrong API key / username, bad request, AT outage). AT answers 201 when it accepted the request.
+  if (!res.ok) {
+    const err = new Error(`Africa's Talking rejected the request (HTTP ${res.status})`);
+    err.httpStatus = res.status === 401 ? 502 : 502;
+    err.publicCode = res.status === 401 ? "provider_auth_failed" : "provider_http_error";
+    err.publicError =
+      res.status === 401
+        ? "SMS provider login failed on our server (invalid AT_USERNAME / AT_API_KEY). Please WhatsApp us on 0716 773 258."
+        : "The SMS provider is not responding correctly. Please try again shortly.";
+    err.atStatus = res.status;
+    err.atDetails = data;
+    throw err;
   }
 
   const recipients = data?.SMSMessageData?.Recipients;
-  if (!res.ok || !Array.isArray(recipients)) {
-    throw new SmsError("SMS_PROVIDER_ERROR", "The SMS provider could not deliver the code. Please try again shortly.", {
+  if (!Array.isArray(recipients) || recipients.length === 0) {
+    const err = new Error(`Africa's Talking returned no recipients: ${data?.SMSMessageData?.Message || "unknown"}`);
+    err.httpStatus = 502;
+    err.publicCode = "provider_no_recipients";
+    err.publicError = "The SMS provider did not accept the number. Please check it and try again.";
+    err.atStatus = res.status;
+    err.atDetails = data;
+    throw err;
+  }
+  const failed = recipients.find((r) => ![100, 101, 102].includes(Number(r.statusCode)));
+  if (failed) {
+    const m = AT_CODES[Number(failed.statusCode)] || {
       http: 502,
-      providerHttpStatus: res.status,
-      details: data,
-    });
+      code: "provider_failed",
+      error: "The SMS provider could not deliver the code. Please try again shortly.",
+    };
+    const err = new Error(`Africa's Talking recipient status ${failed.statusCode} ${failed.status}`);
+    err.httpStatus = m.http;
+    err.publicCode = m.code;
+    err.publicError = m.error;
+    err.atStatus = res.status;
+    err.atDetails = { statusCode: failed.statusCode, status: failed.status, number: failed.number, message: data?.SMSMessageData?.Message };
+    throw err;
   }
-  if (recipients.length === 0) {
-    // AT answers 201 with no recipients for problems like a bad number; the reason is in Message.
-    const reason = data?.SMSMessageData?.Message || "no recipients accepted";
-    console.error(`${tag} no recipients accepted: ${reason}`);
-    throw new SmsError("SMS_NO_RECIPIENT", "The SMS provider did not accept this phone number. Check the number and try again.", {
-      http: 422,
-      providerHttpStatus: res.status,
-      details: data,
-    });
-  }
-
-  const recipient = recipients[0];
-  const statusCode = Number(recipient.statusCode);
-  if (![100, 101, 102].includes(statusCode)) {
-    const info = AT_STATUS_INFO[statusCode];
-    console.error(`${tag} delivery rejected: statusCode=${statusCode} status=${recipient.status} number=${recipient.number}`);
-    throw new SmsError(
-      `SMS_${(info?.name || recipient.status || "REJECTED").toString().toUpperCase()}`,
-      info?.msg || "The SMS provider could not deliver the code. Please try again shortly.",
-      {
-        http: info?.http ?? 502,
-        providerStatus: recipient.status,
-        providerStatusCode: statusCode,
-        providerHttpStatus: res.status,
-        details: data,
-      }
-    );
-  }
-
-  console.log(`${tag} accepted: status=${recipient.status} statusCode=${statusCode} messageId=${recipient.messageId} cost=${recipient.cost}`);
-  return { messageId: recipient.messageId, status: recipient.status, cost: recipient.cost };
+  return data;
 }
-
-/* ---------- Device sessions (proof that THIS device passed OTP for a phone) ---------- */
-
-// After a correct OTP the server issues a random token. The browser keeps it in localStorage; only a hash is stored here.
-// A phone number that is merely "verified in the database" never skips OTP on a new device.
-const SESSION_DAYS = 180;
-const MAX_SESSIONS_PER_PHONE = 5;
-const hashToken = (t) => crypto.createHash("sha256").update(`${t}:${OTP_PEPPER}`).digest("hex");
-const cleanToken = (raw) => {
-  const t = typeof raw === "string" ? raw.trim() : "";
-  return /^[A-Za-z0-9_-]{32,128}$/.test(t) ? t : null;
-};
-const sessionExpiry = () => new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-async function createDeviceSession(phone) {
-  const token = crypto.randomBytes(32).toString("base64url");
-  await sbFetch("device_sessions", {
-    method: "POST",
-    body: JSON.stringify({ phone, token_hash: hashToken(token), expires_at: sessionExpiry() }),
-  });
-  // Keep only the newest sessions for a phone so old devices drop off.
-  const old = await sbFetch(
-    `device_sessions?phone=eq.${encodeURIComponent(phone)}&select=id&order=created_at.desc&offset=${MAX_SESSIONS_PER_PHONE}`
-  );
-  if (Array.isArray(old) && old.length) {
-    await sbFetch(`device_sessions?id=in.(${old.map((r) => r.id).join(",")})`, { method: "DELETE" });
-  }
-  return token;
-}
-
-async function findDeviceSession(phone, token) {
-  if (!token) return null;
-  const rows = await sbFetch(
-    `device_sessions?phone=eq.${encodeURIComponent(phone)}&token_hash=eq.${hashToken(token)}&expires_at=gt.${encodeURIComponent(
-      new Date().toISOString()
-    )}&select=id&limit=1`
-  );
-  return rows?.[0] ?? null;
-}
-
-/* ---------- OTP SMS send limits (each SMS costs money) ---------- */
-
-const SEND_COOLDOWN_SECONDS = 60;
-const MAX_SENDS_PER_PHONE_PER_HOUR = 5;
-const MAX_SENDS_PER_IP_PER_HOUR = 10;
-const ipSends = new Map();
-
-function clientIp(req) {
-  return String(req.headers["x-forwarded-for"] || req.ip || "unknown").split(",")[0].trim();
-}
-// Returns 0 if allowed, otherwise the number of seconds the caller must wait.
-function ipRetryAfter(ip) {
-  const now = Date.now();
-  const hits = (ipSends.get(ip) || []).filter((t) => now - t < 3600000);
-  ipSends.set(ip, hits);
-  return hits.length >= MAX_SENDS_PER_IP_PER_HOUR ? Math.ceil((hits[0] + 3600000 - now) / 1000) : 0;
-}
-const noteIpSend = (ip) => ipSends.set(ip, [...(ipSends.get(ip) || []), Date.now()]);
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, hits] of ipSends) {
-    const live = hits.filter((t) => now - t < 3600000);
-    live.length ? ipSends.set(ip, live) : ipSends.delete(ip);
-  }
-}, 10 * 60 * 1000).unref();
-
-const waitText = (sec) => (sec >= 90 ? `${Math.ceil(sec / 60)} minutes` : `${sec} seconds`);
-
-/* ---------- Routes ---------- */
 
 app.get("/", (req, res) => {
   res.json({ ok: true, service: "twisend-otp-server" });
 });
 
 app.post("/api/otp/status", async (req, res) => {
-  const tag = `[otp/status ${req.id}]`;
   try {
-    const rawPhone = getPhoneInput(req.body);
-    const phone = normalizeKePhone(rawPhone);
-    const enabled = otpReady();
-    console.log(`${tag} raw=${JSON.stringify(rawPhone)} normalized=${phone ? toE164(phone) : "INVALID"} enabled=${enabled}`);
+    const raw = getPhoneInput(req.body);
+    const phone = normalizeKePhone(raw);
+    const enabled = OTP_ENABLED === "true" && Boolean(AT_USERNAME && AT_API_KEY && OTP_PEPPER);
+    log(`[status] raw=${JSON.stringify(raw)} normalized=${phone ? "+" + phone : "INVALID"} enabled=${enabled}`);
 
     if (!phone) {
-      return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...).", code: "INVALID_PHONE" });
+      return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...)." });
     }
 
+    const customers = await sbFetch(
+      `customers?phone_number=eq.${encodeURIComponent(phone)}&select=phone_verified&limit=1`
+    );
     const recentOtps = await sbFetch(
       `otp_codes?phone=eq.${encodeURIComponent(phone)}&order=created_at.desc&limit=1`
     );
@@ -334,74 +232,70 @@ app.post("/api/otp/status", async (req, res) => {
     if (recentOtps?.length) {
       const lastCreated = new Date(recentOtps[0].created_at).getTime();
       const elapsedSec = Math.floor((Date.now() - lastCreated) / 1000);
-      if (elapsedSec < SEND_COOLDOWN_SECONDS) cooldownSeconds = SEND_COOLDOWN_SECONDS - elapsedSec;
+      if (elapsedSec < 60) cooldownSeconds = 60 - elapsedSec;
     }
 
-    // Deliberately no "verified" flag: a number being verified in the database must never skip OTP on a new device.
-    return res.json({ enabled, phone, cooldownSeconds });
+    const blockedFor = waitSeconds("p:" + phone, MAX_SENDS);
+    return res.json({
+      enabled,
+      phone,
+      verified: Boolean(customers?.[0]?.phone_verified),
+      cooldownSeconds,
+      blocked: blockedFor > 0,
+      retryAfterSeconds: blockedFor,
+    });
   } catch (err) {
-    console.error(`${tag} failed:`, err);
-    return res.status(500).json({ error: "Unable to check OTP status right now.", code: "STATUS_FAILED" });
+    logErr("[status] failed:", err.message);
+    return res.status(500).json({ error: "Unable to check OTP status right now." });
   }
 });
 
 app.post("/api/otp/send", async (req, res) => {
-  const tag = `[otp/send ${req.id}]`;
   let otpRowId = null;
+  let phone = null;
   try {
-    const rawPhone = getPhoneInput(req.body);
-    const phone = normalizeKePhone(rawPhone);
-    console.log(`${tag} incoming raw=${JSON.stringify(rawPhone)} normalized=${phone ? toE164(phone) : "INVALID"}`);
-
+    const raw = getPhoneInput(req.body);
+    phone = normalizeKePhone(raw);
+    log(`[send] raw=${JSON.stringify(raw)} normalized=${phone ? "+" + phone : "INVALID"}`);
     if (!phone) {
-      return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...).", code: "INVALID_PHONE" });
+      return res.status(400).json({ error: "Enter a valid Kenyan phone number (07... or 01...).", code: "invalid_phone_number" });
     }
-    if (!otpReady()) {
-      const { username, apiKey } = atConfig();
-      console.error(
-        `${tag} OTP not ready: OTP_ENABLED=${OTP_ENABLED} AT_USERNAME=${username ? "set" : "MISSING"} AT_API_KEY=${apiKey ? "set" : "MISSING"} OTP_PEPPER=${OTP_PEPPER ? "set" : "MISSING"}`
-      );
-      return res.status(503).json({ error: "SMS verification is not enabled yet.", code: "OTP_DISABLED" });
+    if (OTP_ENABLED !== "true" || !AT_USERNAME || !AT_API_KEY || !OTP_PEPPER) {
+      logErr(`[send] SMS OTP disabled: OTP_ENABLED=${OTP_ENABLED} AT_USERNAME=${Boolean(AT_USERNAME)} AT_API_KEY=${Boolean(AT_API_KEY)} OTP_PEPPER=${Boolean(OTP_PEPPER)}`);
+      return res.status(503).json({ error: "SMS OTP is not enabled yet.", code: "otp_disabled" });
     }
 
-    const ip = clientIp(req);
-    const ipWait = ipRetryAfter(ip);
-    if (ipWait > 0) {
-      console.warn(`${tag} IP limit hit for ${ip}: wait ${ipWait}s`);
-      return res.status(429).json({
-        error: `Too many codes were requested from this device. Please try again in ${waitText(ipWait)}.`,
-        code: "IP_LIMIT",
-        retryAfterSeconds: ipWait,
-      });
-    }
-
-    // Last hour of codes for this phone (oldest first): drives both the 60s cooldown and the hourly cap.
-    const hourAgo = new Date(Date.now() - 3600000).toISOString();
     const recentOtps = await sbFetch(
-      `otp_codes?phone=eq.${encodeURIComponent(phone)}&created_at=gte.${encodeURIComponent(hourAgo)}&select=created_at&order=created_at.asc`
+      `otp_codes?phone=eq.${encodeURIComponent(phone)}&order=created_at.desc&limit=1`
     );
     if (recentOtps?.length) {
-      const lastCreated = new Date(recentOtps[recentOtps.length - 1].created_at).getTime();
+      const lastCreated = new Date(recentOtps[0].created_at).getTime();
       const elapsedSec = Math.floor((Date.now() - lastCreated) / 1000);
-      if (elapsedSec < SEND_COOLDOWN_SECONDS) {
-        console.log(`${tag} cooldown active for ${toE164(phone)}: ${SEND_COOLDOWN_SECONDS - elapsedSec}s left`);
+      if (elapsedSec < 60) {
+        log(`[send] cooldown active for +${phone}: ${60 - elapsedSec}s left`);
         return res.status(429).json({
-          error: `Please wait ${SEND_COOLDOWN_SECONDS - elapsedSec}s before requesting another code.`,
-          code: "COOLDOWN",
-          cooldownSeconds: SEND_COOLDOWN_SECONDS - elapsedSec,
-        });
-      }
-      if (recentOtps.length >= MAX_SENDS_PER_PHONE_PER_HOUR) {
-        const wait = Math.max(1, Math.ceil((new Date(recentOtps[0].created_at).getTime() + 3600000 - Date.now()) / 1000));
-        console.warn(`${tag} hourly limit hit for ${toE164(phone)}: ${recentOtps.length} codes in the last hour, wait ${wait}s`);
-        return res.status(429).json({
-          error: `Too many codes were requested for this number. Please try again in ${waitText(wait)}.`,
-          code: "HOURLY_LIMIT",
-          retryAfterSeconds: wait,
+          error: `Please wait ${60 - elapsedSec}s before requesting another code.`,
+          code: "cooldown",
+          cooldownSeconds: 60 - elapsedSec,
         });
       }
     }
-    noteIpSend(ip);
+
+    // Attempt limit: counts every request that gets this far (SMS success OR failure), per phone and per IP.
+    const ip = clientIp(req);
+    const wait = Math.max(waitSeconds("p:" + phone, MAX_SENDS), waitSeconds("i:" + ip, IP_MAX_SENDS));
+    if (wait > 0) {
+      logErr(`[send] RATE LIMITED +${phone} ip=${ip}: retry in ${wait}s`);
+      res.setHeader("Retry-After", String(wait));
+      return res.status(429).json({
+        error: tryLaterMsg(wait),
+        code: "too_many_attempts",
+        retryAfterSeconds: wait,
+      });
+    }
+    recordHit("p:" + phone);
+    recordHit("i:" + ip);
+    log(`[send] attempt ${recent("p:" + phone).length}/${MAX_SENDS} for +${phone} in the last ${WINDOW_MS / 60000} min`);
 
     const code = String(crypto.randomInt(100000, 1000000));
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
@@ -416,57 +310,45 @@ app.post("/api/otp/send", async (req, res) => {
         attempts: 0,
       }),
     });
-    otpRowId = Array.isArray(inserted) ? inserted[0]?.id ?? null : null;
-    console.log(`${tag} OTP stored (row ${otpRowId ?? "?"}), sending SMS to ${toE164(phone)}`);
+    otpRowId = inserted?.[0]?.id ?? null;
+    log(`[send] stored OTP row id=${otpRowId} for +${phone}; calling Africa's Talking`);
 
-    const result = await sendSmsViaAfricasTalking(
-      phone,
-      `Your Twisend verification code is ${code}. Valid for 10 minutes.`,
-      `[AT ${req.id}]`
-    );
+    await sendSmsViaAfricasTalking(phone, `Your Twisend verification code is ${code}. Valid for 10 minutes.`);
 
-    return res.json({ sent: true, phone, expiresInSeconds: 600, messageId: result.messageId });
+    log(`[send] SMS accepted by Africa's Talking for +${phone}`);
+    return res.json({ sent: true, phone, expiresInSeconds: 600 });
   } catch (err) {
-    // The SMS never went out, so drop the stored code. Otherwise the 60s cooldown would block an immediate retry.
-    if (otpRowId !== null) {
+    logErr(
+      `[send] FAILED for ${phone ? "+" + phone : "?"}: ${err.message}`,
+      err.atDetails ? `| AT details: ${JSON.stringify(err.atDetails)}` : `| ${err.stack || err}`
+    );
+    // The SMS never went out, so remove the unused code. Otherwise the 60-second cooldown would block the user's retry.
+    if (otpRowId) {
       try {
         await sbFetch(`otp_codes?id=eq.${otpRowId}`, { method: "DELETE" });
-        console.log(`${tag} removed unsent OTP row ${otpRowId}`);
-      } catch (cleanupErr) {
-        console.error(`${tag} could not remove unsent OTP row ${otpRowId}:`, cleanupErr.message);
+        log(`[send] removed unused OTP row id=${otpRowId}`);
+      } catch (e) {
+        logErr("[send] could not remove unused OTP row:", e.message);
       }
     }
-
-    if (err instanceof SmsError) {
-      console.error(
-        `${tag} SMS FAILED code=${err.code} providerStatus=${err.providerStatus ?? "-"} providerStatusCode=${err.providerStatusCode ?? "-"} providerHttp=${err.providerHttpStatus ?? "-"} details=${JSON.stringify(err.details ?? null)}`
-      );
-      return res.status(err.http).json({
-        error: err.userMessage,
-        code: err.code,
-        provider: {
-          status: err.providerStatus ?? null,
-          statusCode: err.providerStatusCode ?? null,
-          httpStatus: err.providerHttpStatus ?? null,
-        },
-      });
-    }
-
-    console.error(`${tag} unexpected failure:`, err);
-    return res.status(500).json({ error: "Could not start verification right now. Please try again shortly.", code: "OTP_INTERNAL" });
+    const status = err.httpStatus || 502;
+    return res.status(status).json({
+      error: err.publicError || "Could not send verification SMS. Please try again shortly.",
+      code: err.publicCode || "send_failed",
+      message: err.message,
+      provider: err.atDetails ?? null,
+    });
   }
 });
 
 app.post("/api/otp/verify", async (req, res) => {
-  const tag = `[otp/verify ${req.id}]`;
   try {
-    const rawPhone = getPhoneInput(req.body);
-    const phone = normalizeKePhone(rawPhone);
+    const phone = normalizeKePhone(getPhoneInput(req.body));
     const code = String(req.body?.code || "").trim();
-    console.log(`${tag} raw=${JSON.stringify(rawPhone)} normalized=${phone ? toE164(phone) : "INVALID"} codeLength=${code.length}`);
+    log(`[verify] normalized=${phone ? "+" + phone : "INVALID"} codeFormatOk=${/^\d{6}$/.test(code)}`);
 
     if (!phone || !/^\d{6}$/.test(code)) {
-      return res.status(400).json({ error: "Enter a valid phone number and 6-digit code.", code: "INVALID_INPUT" });
+      return res.status(400).json({ error: "Enter a valid phone number and 6-digit code." });
     }
 
     const rows = await sbFetch(
@@ -475,13 +357,13 @@ app.post("/api/otp/verify", async (req, res) => {
     const record = rows?.[0];
 
     if (!record) {
-      return res.status(400).json({ error: "No active verification code found. Request a new code.", code: "NO_ACTIVE_CODE" });
+      return res.status(400).json({ error: "No active verification code found. Request a new code." });
     }
     if (new Date(record.expires_at).getTime() < Date.now()) {
-      return res.status(400).json({ error: "That code has expired. Request a new code.", code: "CODE_EXPIRED" });
+      return res.status(400).json({ error: "That code has expired. Request a new code." });
     }
     if (record.attempts >= 5) {
-      return res.status(429).json({ error: "Too many wrong attempts. Request a new code.", code: "TOO_MANY_ATTEMPTS" });
+      return res.status(429).json({ error: "Too many wrong attempts. Request a new code." });
     }
 
     const isMatch = hashOtp(phone, code) === record.code_hash;
@@ -490,8 +372,8 @@ app.post("/api/otp/verify", async (req, res) => {
         method: "PATCH",
         body: JSON.stringify({ attempts: record.attempts + 1 }),
       });
-      console.log(`${tag} wrong code for ${toE164(phone)} (attempt ${record.attempts + 1})`);
-      return res.status(401).json({ error: "Invalid verification code.", code: "WRONG_CODE" });
+      log(`[verify] wrong code for +${phone} (attempt ${record.attempts + 1})`);
+      return res.status(401).json({ error: "Invalid verification code." });
     }
 
     await sbFetch(`otp_codes?id=eq.${record.id}`, {
@@ -504,84 +386,14 @@ app.post("/api/otp/verify", async (req, res) => {
       body: JSON.stringify({ phone_verified: true }),
     });
 
-    // Prove-this-device token. If it cannot be created the user is still verified now; they just verify again next visit.
-    let deviceToken = null;
-    try {
-      deviceToken = await createDeviceSession(phone);
-    } catch (sessErr) {
-      console.error(`${tag} could not create device session:`, sessErr.message);
-    }
-
-    console.log(`${tag} verified ${toE164(phone)} deviceSession=${deviceToken ? "issued" : "NOT issued"}`);
-    return res.json({ verified: true, phone, deviceToken });
+    log(`[verify] +${phone} verified`);
+    return res.json({ verified: true, phone });
   } catch (err) {
-    console.error(`${tag} failed:`, err);
-    return res.status(500).json({ error: "Could not verify code right now.", code: "VERIFY_FAILED" });
+    logErr("[verify] failed:", err.message);
+    return res.status(500).json({ error: "Could not verify code right now." });
   }
 });
-
-// Is this device's saved token still valid for this phone? (No SMS is ever sent here.)
-app.post("/api/otp/session", async (req, res) => {
-  const tag = `[otp/session ${req.id}]`;
-  try {
-    const phone = normalizeKePhone(getPhoneInput(req.body));
-    const token = cleanToken(req.body?.deviceToken);
-    if (!phone) return res.status(400).json({ error: "Enter a valid Kenyan phone number.", code: "INVALID_PHONE" });
-    const session = await findDeviceSession(phone, token);
-    if (session) {
-      // Sliding expiry: a device that keeps coming back stays remembered.
-      sbFetch(`device_sessions?id=eq.${session.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ last_seen_at: new Date().toISOString(), expires_at: sessionExpiry() }),
-      }).catch((e) => console.error(`${tag} could not refresh session:`, e.message));
-    }
-    console.log(`${tag} ${toE164(phone)} valid=${Boolean(session)}`);
-    return res.json({ valid: Boolean(session), phone });
-  } catch (err) {
-    console.error(`${tag} failed:`, err);
-    return res.status(500).json({ error: "Could not check this device right now.", code: "SESSION_FAILED" });
-  }
-});
-
-// "Not you? Tap here to change": forget this device's session on the server too.
-app.post("/api/otp/logout", async (req, res) => {
-  const tag = `[otp/logout ${req.id}]`;
-  try {
-    const phone = normalizeKePhone(getPhoneInput(req.body));
-    const token = cleanToken(req.body?.deviceToken);
-    if (phone && token) {
-      await sbFetch(`device_sessions?phone=eq.${encodeURIComponent(phone)}&token_hash=eq.${hashToken(token)}`, { method: "DELETE" });
-      console.log(`${tag} session removed for ${toE164(phone)}`);
-    }
-    return res.json({ ok: true });
-  } catch (err) {
-    console.error(`${tag} failed:`, err);
-    return res.status(500).json({ error: "Could not sign out this device right now.", code: "LOGOUT_FAILED" });
-  }
-});
-
-// Catch-all error handler (e.g. malformed JSON bodies) so every failure is logged and returns clean JSON.
-app.use((err, req, res, next) => {
-  console.error(`[error ${req.id || "-"}] ${req.method} ${req.originalUrl}:`, err);
-  if (res.headersSent) return next(err);
-  const status = err.status || err.statusCode || 500;
-  res.status(status).json({
-    error: err.type === "entity.parse.failed" ? "Invalid request body." : "Unexpected server error.",
-    code: "SERVER_ERROR",
-  });
-});
-
-process.on("unhandledRejection", (reason) => console.error("[unhandledRejection]", reason));
-process.on("uncaughtException", (err) => console.error("[uncaughtException]", err));
 
 app.listen(PORT, () => {
-  const { username, apiKey, senderId } = atConfig();
-  console.log(`Twisend OTP server listening on port ${PORT}`);
-  console.log(
-    `[config] AT endpoint=${AT_ENDPOINT} AT_USERNAME=${username || "MISSING"} AT_API_KEY=${
-      apiKey ? `set (${apiKey.length} chars)` : "MISSING"
-    } AT_SENDER_ID=${senderId || "(default)"} OTP_ENABLED=${OTP_ENABLED} OTP_PEPPER=${OTP_PEPPER ? "set" : "MISSING"} SUPABASE_URL=${
-      SUPABASE_URL ? "set" : "MISSING"
-    } SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY ? "set" : "MISSING"}`
-  );
+  log(`Twisend OTP server listening on port ${PORT}`);
 });
