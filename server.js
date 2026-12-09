@@ -8,7 +8,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
@@ -391,6 +391,94 @@ app.post("/api/otp/verify", async (req, res) => {
   } catch (err) {
     logErr("[verify] failed:", err.message);
     return res.status(500).json({ error: "Could not verify code right now." });
+  }
+});
+
+/* ---------- Delivery SMS (rider actions in the Staff app) ----------
+   POST /api/order-sms  { order_id, event }   Authorization: Bearer <staff access token>
+   The message text is fixed here, never taken from the request. The database confirms the caller is the
+   assigned rider (or admin), that the event really happened in the last 3 hours, and that it was not
+   already sent (public.tw_sms_claim / tw_sms_result). */
+const SMS_TEXT = {
+  pickup_arrived: {
+    sender: "TWISEND: Your rider has arrived at pickup. Your 10 mins free waiting time has started; KSh 3/min applies afterward.",
+  },
+  dropoff_arrived: {
+    recipient: "TWISEND: Your rider has arrived at your drop-off location",
+    sender: "TWISEND: Rider has arrived at drop-off. 15 mins free waiting started; KSh 3/min applies afterward",
+  },
+  recipient_unreachable: {
+    sender:
+      "TWISEND Alert: Recipient is not picking calls at drop-off. Please call them or reply if rider should leave parcel with gateman/security. KSh 3/min applies after 15 mins free wait.",
+  },
+};
+
+async function staffUserId(req) {
+  const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || ""));
+  if (!m) return null;
+  const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    signal: AbortSignal.timeout(10000),
+    headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${m[1]}` },
+  });
+  if (!r.ok) return null;
+  const u = await r.json().catch(() => null);
+  return u?.id || null;
+}
+
+app.post("/api/order-sms", async (req, res) => {
+  const orderId = String(req.body?.order_id || "");
+  const event = String(req.body?.event || "");
+  try {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId) || !SMS_TEXT[event]) {
+      return res.status(400).json({ error: "invalid_request" });
+    }
+    if (!AT_USERNAME || !AT_API_KEY || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(503).json({ error: "sms_not_configured" });
+    }
+    const uid = await staffUserId(req);
+    if (!uid) return res.status(401).json({ error: "unauthorized" });
+    const ip = clientIp(req);
+    if (waitSeconds("o:" + uid, 120) > 0) return res.status(429).json({ error: "too_many_requests" });
+    recordHit("o:" + uid);
+
+    const claim = await sbFetch("rpc/tw_sms_claim", {
+      method: "POST",
+      body: JSON.stringify({ p_order: orderId, p_event: event, p_user: uid }),
+    });
+    if (!claim?.ok) {
+      log(`[order-sms] skipped order=${orderId} event=${event} reason=${claim?.reason}`);
+      return res.status(claim?.reason === "already_sent" ? 200 : 403).json({ sent: false, reason: claim?.reason || "denied" });
+    }
+
+    const tpl = SMS_TEXT[event];
+    const targets = [];
+    if (tpl.recipient) {
+      const to = normalizeKePhone(claim.recipient_phone || "");
+      if (to) targets.push(["recipient", to, tpl.recipient]);
+    }
+    const sender = normalizeKePhone(claim.sender_phone || "");
+    if (tpl.sender && sender) targets.push(["sender", sender, tpl.sender]);
+
+    const out = {};
+    for (const [who, to, text] of targets) {
+      try {
+        await sendSmsViaAfricasTalking(to, text);
+        out[who] = "sent";
+      } catch (e) {
+        out[who] = e.publicCode || "failed";
+        logErr(`[order-sms] ${who} SMS failed order=${orderId} event=${event}: ${e.message}`);
+      }
+    }
+    const ok = Object.values(out).some((v) => v === "sent");
+    await sbFetch("rpc/tw_sms_result", {
+      method: "POST",
+      body: JSON.stringify({ p_order: orderId, p_event: event, p_ok: ok, p_detail: JSON.stringify(out) }),
+    }).catch((e) => logErr("[order-sms] could not record result:", e.message));
+    log(`[order-sms] order=${orderId} event=${event} ip=${ip} result=${JSON.stringify(out)}`);
+    return res.json({ sent: ok, result: out });
+  } catch (err) {
+    logErr("[order-sms] failed:", err.message);
+    return res.status(500).json({ error: "sms_failed" });
   }
 });
 
